@@ -129,7 +129,7 @@ class JiraIssue(ImportConfig):
 
     def __init__(self, issue):
         self.id = int(issue["id"])
-        self.self_ = issue["self"]
+        self.self_ = issue.get("self") or f"{self._JIRA_URL}rest/api/3/issue/{issue['id']}"
         self.key = issue["key"]
         self.created = datetime.strptime(issue["fields"]["created"], self._JIRA_DATETIME_FORMAT)
         self.updated = datetime.strptime(issue["fields"]["updated"], self._JIRA_DATETIME_FORMAT)
@@ -150,8 +150,9 @@ class JiraIssue(ImportConfig):
         self.priority = issue["fields"]["priority"]["name"]
         self.labels = issue["fields"]["labels"]
         milestones = []
-        if issue["fields"][self._JIRA_MILESTONE_FIELD]:
-            for milestone in issue["fields"][self._JIRA_MILESTONE_FIELD]:
+        milestone_field = issue["fields"].get(self._JIRA_MILESTONE_FIELD)
+        if milestone_field:
+            for milestone in milestone_field:
                 start_date = None
                 if "startDate" in milestone.keys():
                     start_date = datetime.strptime(milestone["startDate"], self._JIRA_DATETIME_FORMAT)
@@ -201,20 +202,23 @@ class Jira(ImportConfig):
     def __retrieve_jira_issues_list(self) -> Optional[List[JiraIssue]]:
         self._reset_issue_index()
         issues = []
-        start_at = 0
         max_results = 100
+        next_page_token = None
         while True:
+            page_token = f"&nextPageToken={next_page_token}" if next_page_token else ""
             jira_issues = requests.get(
-                f'{self._JIRA_URL}rest/api/2/search?jql=project={self._JIRA_PROJECT}+ORDER+BY+id+ASC&maxResults='
-                f'{str(max_results)}&startAt={str(start_at)}',
+                f'{self._JIRA_URL}rest/api/3/search/jql?jql=project={self._JIRA_PROJECT}+ORDER+BY+id+ASC&fields=*all'
+                f'&maxResults={str(max_results)}{page_token}',
                 auth=HTTPBasicAuth(*self._JIRA_ACCOUNT),
                 verify=self._JIRA_VERIFY_SSL,
                 headers={"Content-Type": "application/json"}
             ).json()
             if "issues" in jira_issues.keys():
                 issues = issues + jira_issues["issues"]
-                start_at = start_at + max_results
-                if start_at > jira_issues["total"]:
+                if jira_issues.get("isLast", True):
+                    break
+                next_page_token = jira_issues.get("nextPageToken")
+                if not next_page_token:
                     break
             else:
                 break
@@ -317,8 +321,8 @@ class GitLabIssue:
 class GitLabImport(Jira):
     __gitlab: Gitlab
     __project = None
-    __gitlab_users = [GitLabUser]
-    __gitlab_default_user = GitLabUser
+    __gitlab_users: List[GitLabUser] = []
+    __gitlab_default_user: Optional[GitLabUser] = None
     __gitlab_headers = None
     __replace_user_dict = {}
     __jira_gitlab_issues_hash = {}
@@ -349,7 +353,7 @@ class GitLabImport(Jira):
             return None
         replace_dict = {}
         for user in self._jira_users:
-            key = r"\[~accountid:"+user.account_id+"\]"
+            key = r"\[~accountid:" + user.account_id + r"\]"
             value = r"@"+self.__map_jira_user(display_name=user.display_name).login
             replace_dict[key] = value
         return replace_dict
@@ -364,6 +368,16 @@ class GitLabImport(Jira):
                 self.__gitlab_default_user = GitLabUser(id_=member.id, login=member.attributes.get("username"))
                 self.__gitlab_headers["SUDO"] = self.__gitlab_default_user.login
                 continue
+        if self.__gitlab_default_user is None and members:
+            fallback = members[0]
+            self.__gitlab_default_user = GitLabUser(id_=fallback.id, login=fallback.attributes.get("username"))
+            if self._GITLAB_SUDO:
+                self.__gitlab_headers["SUDO"] = self.__gitlab_default_user.login
+            logging.warning(
+                "GitLab default user %s not found; falling back to %s",
+                self._GITLAB_DEFAULT_USER,
+                self.__gitlab_default_user.login,
+            )
         return [GitLabUser(id_=member.id, login=member.attributes.get("username")) for member in members]
 
     def __map_jira_user(self, **kwargs) -> Optional[GitLabUser]:
@@ -383,6 +397,8 @@ class GitLabImport(Jira):
             dictionary = {}
         if text is None:
             return ''
+        if isinstance(text, dict):
+            text = self.__adf_to_text(text)
         t = text
 
         t = re.sub(r'\s*\{noformat}\s*', r'```', t)
@@ -447,6 +463,18 @@ class GitLabImport(Jira):
                 t = re.sub(k, v, t)
 
         return t
+
+    def __adf_to_text(self, node) -> str:
+        if isinstance(node, str):
+            return node
+        if isinstance(node, list):
+            return "".join(self.__adf_to_text(child) for child in node)
+        if isinstance(node, dict):
+            if "text" in node:
+                return node["text"]
+            if "content" in node:
+                return "".join(self.__adf_to_text(child) for child in node["content"])
+        return ""
 
     def __upload_attachment(self, attachment: JiraAttachment) -> Optional[dict]:
         if self._GITLAB_SUDO:
@@ -593,6 +621,8 @@ class GitLabImport(Jira):
             else:
                 comment_text = f"Comment by {self.__map_jira_user(display_name=comment.author.display_name).login}\n\n"
             comment_text = comment_text + self.__multiple_replace(comment.body, replace_dict)
+            if not comment_text.strip():
+                continue
             body = {"body": comment_text}
             created_issue.notes.create(body, sudo=self.__gitlab_headers["SUDO"])
         # Deleting attachments for memory saving
